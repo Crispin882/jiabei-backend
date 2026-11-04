@@ -1109,11 +1109,11 @@ app.get('/tts-free', async (req, res) => {
 });
 
 /* 免费 Edge TTS 端点（零 key）。前端整句朗读/听优先调用此端点。
- * 链路（2026-10-27）：微软风控 Render 出口 IP → node-edge-tts 在 Render 必挂；
- * 改为先调 Cloudflare Worker 中转的 Edge TTS（CF 出口 IP 池大，未被风控，实测出音频）。
- * workers.dev 在国内被 DNS 污染/SNI 封锁 → 前端不直连 Worker，一律经本后端（海外）代理。
- * Worker 失败再回落本地 node-edge-tts（万一微软解除风控可自动恢复）。 */
-const CF_TTS_URL = String(process.env.CF_TTS_URL || 'https://jiabei-tts.crispin-xs.workers.dev').replace(/\/+$/, '');
+ * 2026-10-27 实测定论：微软对数据中心出口 IP 全面风控 —— Render 美西/新加坡、Cloudflare Workers
+ * 全部握手被拒（HTTP 200 非 101），仅家庭宽带 IP 能过。node-edge-tts 在 Render 上 100% 失败。
+ * 保留本端点：本地开发可用 + 微软若解除风控可自动恢复；前端失败后自动降级 /tts-free（百度）。
+ * CF Worker 中转已验证同样被风控 → 默认关闭；若要启用设 env CF_TTS_URL=https://xxx.workers.dev */
+const CF_TTS_URL = String(process.env.CF_TTS_URL || '').replace(/\/+$/, '');
 const _edgeRate = new Map(); // ip -> [timestamps]
 function edgeRateOk(ip) {
   const now = Date.now();
@@ -1141,20 +1141,22 @@ app.get('/tts-edge', async (req, res) => {
     return res.send(cached);
   }
 
-  // ① 首选：Cloudflare Worker 中转的 Edge TTS（纯正 neural 音）
+  // ① 首选：Cloudflare Worker 中转的 Edge TTS（仅当显式配置 CF_TTS_URL 时启用；2026-10-27 实测微软同样风控 CF 出口，默认关）
   let cfErr = '';
-  try {
-    const url = CF_TTS_URL + '/tts?text=' + encodeURIComponent(text) + '&voice=' + encodeURIComponent(voice) + '&rate=' + encodeURIComponent(rate);
-    const buf = await fetchAudioBuffer(url, 20000);
-    freeCacheSet(cacheKey, buf);
-    res.set('Content-Type', 'audio/mpeg');
-    res.set('Cache-Control', 'public, max-age=86400');
-    res.set('X-TTS-Source', 'edge-cf');
-    try { recordCall('Edge TTS(CF)'); } catch (_) {}
-    return res.send(buf);
-  } catch (e) {
-    cfErr = (e && e.message) || String(e);
-    console.log('[tts-edge] CF worker failed:', cfErr);
+  if (CF_TTS_URL) {
+    try {
+      const url = CF_TTS_URL + '/tts?text=' + encodeURIComponent(text) + '&voice=' + encodeURIComponent(voice) + '&rate=' + encodeURIComponent(rate);
+      const buf = await fetchAudioBuffer(url, 20000);
+      freeCacheSet(cacheKey, buf);
+      res.set('Content-Type', 'audio/mpeg');
+      res.set('Cache-Control', 'public, max-age=86400');
+      res.set('X-TTS-Source', 'edge-cf');
+      try { recordCall('Edge TTS(CF)'); } catch (_) {}
+      return res.send(buf);
+    } catch (e) {
+      cfErr = (e && e.message) || String(e);
+      console.log('[tts-edge] CF worker failed:', cfErr);
+    }
   }
 
   // ② 回落：本地 node-edge-tts（微软若解除对 Render 的风控可自动恢复）
@@ -1227,9 +1229,13 @@ app.post('/chat', express.json({ limit: '60kb' }), async (req, res) => {
   const messages = Array.isArray(req.body && req.body.messages) ? req.body.messages : [];
   if (!messages.length) return res.status(400).json({ error: 'empty', message: 'messages 为空' });
   // 轻量把关：限制角色与条数，避免异常输入
+  // ⚠️ 2026-11-04 修复：system 消息放宽到 8000 字符 —— 场景对话「AI 拓展」的 system prompt
+  //   （基础人设 ~1.8k + 场景拓展规则 ~1.8k）合并后约 3.6k，此前被一刀切截到 2000，
+  //   「场景/角色/任务/允许聊的方向」整段被切掉 → AI 在问路场景里说"long time no see"完全不跟场景。
+  //   user/assistant 仍保持 2000（防异常输入的目的不变；孩子说话远短于此）。
   const clean = messages.slice(-40).map(m => ({
     role: (m.role === 'system' || m.role === 'user' || m.role === 'assistant') ? m.role : 'user',
-    content: String(m.content || '').slice(0, 2000)
+    content: String(m.content || '').slice(0, m.role === 'system' ? 8000 : 2000)
   })).filter(m => m.content);
   if (!clean.length) return res.status(400).json({ error: 'empty', message: '有效消息为空' });
   try {
@@ -1296,10 +1302,10 @@ app.post('/chat-audio', upload.single('audio'), async (req, res) => {
   let messages = [];
   try { messages = JSON.parse(req.body.messages || '[]'); } catch (_) { messages = []; }
   if (!Array.isArray(messages) || !messages.length) return res.status(400).json({ error: 'empty', message: 'messages 为空' });
-  // 轻量把关：限制角色、条数与长度（与 /chat 保持一致）
+  // 轻量把关：限制角色、条数与长度（与 /chat 保持一致；system 放宽到 8000，理由见 /chat 注释）
   const clean = messages.slice(-24).map(m => ({
     role: (m.role === 'system' || m.role === 'user' || m.role === 'assistant') ? m.role : 'user',
-    content: String(m.content || '').slice(0, 2000)
+    content: String(m.content || '').slice(0, m.role === 'system' ? 8000 : 2000)
   })).filter(m => m.content);
   if (!clean.length) return res.status(400).json({ error: 'empty', message: '有效消息为空' });
   const dataUri = 'data:audio/wav;base64,' + req.file.buffer.toString('base64');
