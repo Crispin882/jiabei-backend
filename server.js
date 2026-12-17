@@ -774,7 +774,7 @@ function isModelFatal(code, msg){
       || c.includes('model') || c.includes('quota') || c.includes('throttl');
 }
 
-async function chatQwen(messages, tried, maxTokens) {
+async function chatQwen(messages, tried, maxTokens, timeoutMs) {
   tried = tried || [];
   // 从池里挑第一个还没试过的模型（池已过滤掉已下线/即将下线模型）
   const model = ACTIVE_CHAT_MODELS.find(m => !tried.includes(m));
@@ -795,14 +795,14 @@ async function chatQwen(messages, tried, maxTokens) {
   try {
     r = await fetch(url, {
       method: 'POST',
-      signal: AbortSignal.timeout(30000),
+      signal: AbortSignal.timeout(timeoutMs || 30000), // 普通聊天 30s 快速失败；AI 出卷分节由 /chat-task 传 120000
       headers: { 'Authorization': 'Bearer ' + API_KEY, 'Content-Type': 'application/json' },
       body: JSON.stringify(body)
     });
   } catch (netErr) {
     // 网络层失败也尝试下一个模型
     tried.push(model);
-    return chatQwen(messages, tried, maxTokens);
+    return chatQwen(messages, tried, maxTokens, timeoutMs);
   }
   const ct = r.headers.get('content-type') || '';
   // 流式：server-sent-events；非流式（个别模型不支持 stream）：普通 JSON
@@ -811,7 +811,7 @@ async function chatQwen(messages, tried, maxTokens) {
     if (!out.sawChunk) {
       // 流式但一点内容都没收到，视为该模型异常 → 试下一个
       tried.push(model);
-      return chatQwen(messages, tried);
+      return chatQwen(messages, tried, maxTokens, timeoutMs);
     }
     return out;
   }
@@ -822,7 +822,7 @@ async function chatQwen(messages, tried, maxTokens) {
     if (isModelFatal(code, msg)) {
       // 该模型不可用 → 试下一个
       tried.push(model);
-      return chatQwen(messages, tried);
+      return chatQwen(messages, tried, maxTokens, timeoutMs);
     }
     // 非模型问题（如请求格式错误）→ 直接抛，不再重试
     throw new Error(`云端对话失败[${code}]：${msg}`);
@@ -1264,7 +1264,7 @@ app.post('/chat-task', express.json({ limit: '200kb' }), (req, res) => {
   const id = newTask();
   (async () => {
     try {
-      const out = await chatQwen(clean, [], 4000);  // AI 出卷分节输出大（阅读4篇/完形15空/双作文），提高上限防截断
+      const out = await chatQwen(clean, [], 4000, 120000); // AI 出卷分节输出大（4篇阅读/15空完形/双作文），30s 不够
       if (!out || !out.text) {
         finishTask(id, { status: 'error', error: 'AI 未返回内容，请重试' });
         return;
