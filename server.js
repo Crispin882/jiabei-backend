@@ -774,7 +774,7 @@ function isModelFatal(code, msg){
       || c.includes('model') || c.includes('quota') || c.includes('throttl');
 }
 
-async function chatQwen(messages, tried) {
+async function chatQwen(messages, tried, maxTokens) {
   tried = tried || [];
   // 从池里挑第一个还没试过的模型（池已过滤掉已下线/即将下线模型）
   const model = ACTIVE_CHAT_MODELS.find(m => !tried.includes(m));
@@ -784,7 +784,7 @@ async function chatQwen(messages, tried) {
     model: model,
     messages: messages,
     temperature: 0.7,
-    max_tokens: 2000, // 需覆盖短文/对话/例句生成（高级短文 11-15 句+逐句中文翻译约 1.5k tokens），私教聊天一般远小于此
+    max_tokens: maxTokens || 2000, // 私聊/短文用 2000；AI 出卷分节（阅读4篇/完形15空/双作文）由 /chat-task 传 4000 防截断
     stream: true, // 流式输出：首 token 极快，前端边收边朗读，消除"整段等"
     // 关键：qwen3.6-flash 默认走 thinking，首 token 慢；必须用【顶层】 enable_thinking:false 关闭。
     // 注意不能用 extra_body（那是 OpenAI Python SDK 的写法；原生 fetch 直接发 JSON 时 extra_body 会被服务端忽略，
@@ -802,7 +802,7 @@ async function chatQwen(messages, tried) {
   } catch (netErr) {
     // 网络层失败也尝试下一个模型
     tried.push(model);
-    return chatQwen(messages, tried);
+    return chatQwen(messages, tried, maxTokens);
   }
   const ct = r.headers.get('content-type') || '';
   // 流式：server-sent-events；非流式（个别模型不支持 stream）：普通 JSON
@@ -1264,7 +1264,7 @@ app.post('/chat-task', express.json({ limit: '200kb' }), (req, res) => {
   const id = newTask();
   (async () => {
     try {
-      const out = await chatQwen(clean);
+      const out = await chatQwen(clean, [], 4000);  // AI 出卷分节输出大（阅读4篇/完形15空/双作文），提高上限防截断
       if (!out || !out.text) {
         finishTask(id, { status: 'error', error: 'AI 未返回内容，请重试' });
         return;
