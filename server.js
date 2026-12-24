@@ -71,6 +71,7 @@ const PASSAGE_OCR_PROMPT = `你是一个英语短文识别器。输入是 1 到�
 - 情形 (c)(d) 或中文集中在独立译文框：逐句 zh 一律填空字符串 ""；把整框中文按中文句末标点（。！？）切成单句、去掉括号逐词注释和序号，再按原顺序拼接为一个字符串填入 fullZh（整篇中文译文）。
 - 严禁把整框/整段中文塞进某一个 zh，严禁按出现顺序把译文框硬配到英文句子上，严禁把同一段中文重复填给多句，严禁自行翻译补齐。
 - 中文译文（zh 或 fullZh）中只保留通顺的译文：原图夹在中文词后的（little）（girl）(put on) 等括号逐词注释、音标、栏目名必须全部删除，一个括号都不留（仅纯中文括号可保留）。
+- 译文必须是通顺中文，严禁多写重复字/重复词（例如「遇到了了」「了了一匹狼」「的的红帽子」）；拼接 fullZh 时注意相邻两句衔接处不要重复同一个字，输出前逐句通读一遍，发现叠字立即删去多余的一个。
 
 输出：只输出合法 JSON（不要 markdown、不要任何解释）：
 {"title":string, "level":"入门"|"初级"|"中级"|"高级"（无法判断可留空字符串 ""）, "fullZh":string, "sentences":[string], "lines":[{"t":string,"indent":true|false}]}
@@ -228,12 +229,21 @@ async function callDoubaoVision(dataUri, promptText) {
   return content;
 }
 
-// 剥离中文译文中的括号逐词注释/音标（如（little）(put on)（/lɪtl/））；纯中文括号内容保留
+// 剥离中文译文中的括号逐词注释/音标（如（little）(put on)（/lɪtl/））；纯中文括号内容保留；并折叠误重复的虚词
 function stripGlosses(s) {
-  return String(s || '')
+  return dedupeZh(String(s || '')
     .replace(/[（(]\s*[^）)]*[A-Za-z\u0250-\u02AFˈˌ:][^）)]*\s*[）)]/g, '')
     .replace(/\s{2,}/g, ' ')
-    .trim();
+    .trim());
+}
+// 折叠中文译文里误重复的虚词/量词（遇到了了 → 遇到了；的的 → 的）；叠词如「一个个」「看看」「常常」不受影响，「的的确确」保留
+function dedupeZh(s) {
+  let t = String(s || '');
+  const keep = [];
+  t = t.replace(/的的确确/g, function (m) { keep.push(m); return '\u0000' + (keep.length - 1) + '\u0000'; });
+  t = t.replace(/([了的地得在是和与就都也又再很这那])\1+/g, '$1');
+  t = t.replace(/\u0000(\d+)\u0000/g, function (_, i) { return keep[+i]; });
+  return t;
 }
 // 把模型误合并的多句英文拆成逐句（句末标点 + 空白 + 大写/开引号）；引号未闭合处不拆，避免拆断引语
 function splitEnglishSentences(en) {
