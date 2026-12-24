@@ -60,12 +60,12 @@ const PASSAGE_OCR_PROMPT = `你是一个英语短文识别器。输入是 1 到�
 (d) 真实读物/课本跨页：英文正文排在一侧，中文译文集中在独立的「译文」框里，周围还有「单词加油站」词表、音标、括号逐词注释、栏目名、插图和相邻的另一篇内容。
 必须忽略：书名/栏目名、章节标题、页码、单词表、音标、括号里的逐词释义（如 little、girl、wear 这类夹在中文里的括注）、插图文字、以及不属于本篇短文的其它板块（如相邻的另一篇故事）。title 只取本篇短文的标题，没有就留空。
 
-第二步｜按原文还原段落与逐句边界
-- 段落边界只看**段首缩进或段间明显空白行**，**不看行末自动折行**：一行排到行尾换到下一行继续、且下一行没有缩进时，仍属同一段；绝不能把折行、引号内说的话、或某一行单独另起一段。
-- 跨页处如果是同一段的续文，就顺接为上一段，不要因为拍照分页而硬分段，也不要把段末句子另起一段。
-- 一句英文就是一个完整句（以句号、问号、感叹号结束，含引号内结束的句子）。不要把相邻多句合并进一个 en，也不要把一句拆成两句。
+第二步｜先逐句列出英文，再单独标出「段首句」
+- 先把英文正文按阅读顺序逐句列进 sentences：一句英文就是一个完整句（以句号、问号、感叹号结束；引号内有多句时，整个引号内容算一个句子，不要拆断引号）。不要把相邻多句合并，也不要把一句拆成两句。
 - 逐字忠实原图，严禁改写、替换或省略任何词：人名、反复出现的专有名词（如 Little Red Riding Hood）、引号内的话、动词时态都必须照抄，不可用 she、he 等代词替代。
-- 输出前逐段核对段首第一句：相邻两段的段首句在原图上必须确有缩进或空行分隔；否则把这两段合并为同一段。
+- 再输出 paraStarts：每个「新段落第一句」在 sentences 中的下标（从 0 开始，升序排列，必须包含 0）。后端按这些下标还原段落。
+- 判断段首的唯一依据：该句在原图上是**新段落的首行**，行首有明显首行缩进（约 1–2 个汉字宽）或段前有空白行。以下情况都不算段首，绝不给下标：行末排满后的自动折行；引号内另起一行；跨页续行；插图旁换行；段末最后一句单独落到下一行。
+- 输出前逐项核对 paraStarts：对照原图确认每个下标对应的句子确有首行缩进或空行；只是折行的下标一律删掉，漏标的真段首一律补上。
 
 第三步｜中文译文（两种模式二选一，严禁混用）
 - 情形 (a)(b) 或逐句对照：每句英文的 zh 填该句对应中文，fullZh 填空字符串 ""。
@@ -74,12 +74,13 @@ const PASSAGE_OCR_PROMPT = `你是一个英语短文识别器。输入是 1 到�
 - 中文译文（zh 或 fullZh）中只保留通顺的译文：原图夹在中文词后的（little）（girl）(put on) 等括号逐词注释、音标、栏目名必须全部删除，一个括号都不留（仅纯中文括号可保留）。
 
 输出：只输出合法 JSON（不要 markdown、不要任何解释）：
-{"title":string, "level":"入门"|"初级"|"中级"|"高级"（无法判断可留空字符串 ""）, "fullZh":string, "paragraphs":[[{"en":string,"zh":string}]]}
+{"title":string, "level":"入门"|"初级"|"中级"|"高级"（无法判断可留空字符串 ""）, "fullZh":string, "sentences":[string], "paraStarts":[int]}
 要求：
-- paragraphs 是段落数组；每段是句子数组；每句含 en（英文句子）和 zh（对应中文翻译，无对应则 ""）。
+- sentences 是英文正文的逐句数组，按阅读顺序排列；paraStarts 是各段首句在 sentences 中的下标数组（升序、含 0），后端据此还原段落。
+- 情形 (a)(b) 逐句对照时，sentences 元素写成 {"en":string,"zh":string} 且 fullZh 填空字符串 ""；情形 (c)(d) 独立译文框时，sentences 元素用纯英文字符串、fullZh 填整篇中文译文。
 - fullZh 与逐句 zh 只能二选一填写，不能同时有内容；都无译文时两者都留空 ""。
 - 多张图是同一篇短文的不同部分，按顺序拼接，不要重复、不要遗漏。
-- 输出前逐项自检：en 是否与原文逐字一致（无漏词/改写）；段落数是否与英文正文换行一致；fullZh 与逐句 zh 是否二选一、无整框塞入与重复、无括号注释；是否混入了词表或其它板块内容。`;
+- 输出前逐项自检：sentences 是否与原文逐字一致（无漏词/改写）；paraStarts 是否只含真正段首（无折行误标、无漏标）；fullZh 与逐句 zh 是否二选一、无整框塞入与重复、无括号注释；是否混入了词表或其它板块内容。`;
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
@@ -270,20 +271,42 @@ function extractPassage(content) {
     try { obj = JSON.parse(s.replace(/,\s*([\]\}])/g, '$1').replace(/\}\s*\{/g, '},{').replace(/\]\s*\[/g, '],[')); }
     catch (e2) { return { title: '', level: '', fullZh: '', paragraphs: [] }; }
   }
-  if (!obj || !Array.isArray(obj.paragraphs)) return { title: '', level: '', fullZh: '', paragraphs: [] };
+  if (!obj || (!Array.isArray(obj.sentences) && !Array.isArray(obj.paragraphs))) return { title: '', level: '', fullZh: '', paragraphs: [] };
+  const base = { title: (obj.title || '').trim(), level: (obj.level || '').trim(), fullZh: stripGlosses(obj.fullZh) };
   const paragraphs = [];
-  (obj.paragraphs || []).forEach(function (para) {
+  if (Array.isArray(obj.sentences)) {
+    // 新契约：扁平逐句 + 段首下标，按 paraStarts 还原段落
     const sents = [];
-    (para || []).forEach(function (s2) {
-      const en = typeof s2 === 'string' ? s2.trim() : String(s2.en || '').trim();
-      const zh = stripGlosses(typeof s2 === 'string' ? '' : s2.zh);
+    (obj.sentences || []).forEach(function (x) {
+      const en = typeof x === 'string' ? x.trim() : String(x.en || '').trim();
+      const zh = stripGlosses(typeof x === 'string' ? '' : x.zh);
       splitEnglishSentences(en).forEach(function (part, i) {
         sents.push({ en: part, zh: i === 0 ? zh : '' });
       });
     });
-    if (sents.length) paragraphs.push(sents);
-  });
-  return { title: (obj.title || '').trim(), level: (obj.level || '').trim(), fullZh: stripGlosses(obj.fullZh), paragraphs: paragraphs };
+    const idx = (Array.isArray(obj.paraStarts) ? obj.paraStarts : [])
+      .map(Number).filter(function (n) { return Number.isInteger(n) && n >= 0 && n < sents.length; });
+    const starts = Array.from(new Set([0].concat(idx))).sort(function (a, b) { return a - b; });
+    starts.forEach(function (st, k) {
+      const end = k + 1 < starts.length ? starts[k + 1] : sents.length;
+      const part = sents.slice(st, end);
+      if (part.length) paragraphs.push(part);
+    });
+  } else {
+    // 兼容旧契约：嵌套 paragraphs
+    (obj.paragraphs || []).forEach(function (para) {
+      const sents = [];
+      (para || []).forEach(function (s2) {
+        const en = typeof s2 === 'string' ? s2.trim() : String(s2.en || '').trim();
+        const zh = stripGlosses(typeof s2 === 'string' ? '' : s2.zh);
+        splitEnglishSentences(en).forEach(function (part, i) {
+          sents.push({ en: part, zh: i === 0 ? zh : '' });
+        });
+      });
+      if (sents.length) paragraphs.push(sents);
+    });
+  }
+  return Object.assign(base, { paragraphs: paragraphs });
 }
 
 /* ---------- 无 key 本地 Tesseract 兜底 ---------- */
