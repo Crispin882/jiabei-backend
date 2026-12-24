@@ -60,15 +60,11 @@ const PASSAGE_OCR_PROMPT = `你是一个英语短文识别器。输入是 1 到�
 (d) 真实读物/课本跨页：英文正文排在一侧，中文译文集中在独立的「译文」框里，周围还有「单词加油站」词表、音标、括号逐词注释、栏目名、插图和相邻的另一篇内容。
 必须忽略：书名/栏目名、章节标题、页码、单词表、音标、括号里的逐词释义（如 little、girl、wear 这类夹在中文里的括注）、插图文字、以及不属于本篇短文的其它板块（如相邻的另一篇故事）。title 只取本篇短文的标题，没有就留空。
 
-第二步｜先逐句列出英文，再单独标出「段首句」
-- 先把英文正文按阅读顺序逐句列进 sentences：一句英文就是一个完整句（以句号、问号、感叹号结束；引号内有多句时，整个引号内容算一个句子，不要拆断引号）。不要把相邻多句合并，也不要把一句拆成两句。
-- 逐字忠实原图，严禁改写、替换或省略任何词：人名、反复出现的专有名词（如 Little Red Riding Hood）、引号内的话、动词时态都必须照抄，不可用 she、he 等代词替代。
-- 再输出 paraFirsts：每个「新段落第一句」的完整英文文本数组（按出现顺序，sentences 的第一句必须包含在内）。后端按句文本定位段落边界，不需要你数下标。
-- 判断段首的实操判据（逐句对照原图，两个条件必须同时成立）：
-  1. 该句另起一行，且行首相对正文常规左边距有**明显首行缩进**（约 1–2 个英文单词宽），不是普通顶格折行；
-  2. 它的上一行是段末：右侧明显留白，且上下两段之间有可见的段间空白或明显更大行距。
-- 排版的先验：小学/初中英语短文一段通常含 3–6 句，整篇通常只有 2–4 段；视觉行首、大写开头、新句子、引号内对话、插图旁换行、跨页续行、行末自动折行**都不等于段首**。宁可少标段首，也不要把段内折行误判成新段。
-- 输出前逐项核对 paraFirsts：对每个候选段首问「它是否有明显首行缩进且前一行是段末留白」；只要有一个条件不确定，就删掉它。
+第二步｜先逐句列出英文，再逐行抄录英文正文并标出「首行缩进」
+- sentences：把英文正文按阅读顺序逐句列进 sentences：一句英文就是一个完整句（以句号、问号、感叹号结束；引号内有多句时，整个引号内容算一个句子，不要拆断引号）。不要把相邻多句合并，也不要把一句拆成两句。逐字忠实原图，严禁改写、替换或省略任何词：人名、反复出现的专有名词（如 Little Red Riding Hood）、引号内的话、动词时态都必须照抄，不可用 she、he 等代词替代。
+- lines：把英文正文按图片上的**印刷行**逐行抄录，一行一条，按阅读顺序（先左页再右页，从上到下）。保留原图真实换行位置：不要把相邻两行合并成一条，也不要按句子重新断行；每行文字逐字照抄（行首行尾的标点、引号照原样）。
+- indent：每条 line 标注该行行首是否有「首行缩进」——即该行第一个字母比同一栏的其余正文行**明显靠右**（约 1–2 个英文单词宽，肉眼可见整行右移）。每段的第一行、以及整篇第一行为 true；正文中间的自动折行、引号内换行、插图旁换行、跨页续行一律为 false。判断只看行首左边界，与句子长短、语义、行末留白无关。
+- 段落边界由后端按「indent 为 true 的行开头的句子」还原，你不需要输出段落数组。
 
 第三步｜中文译文（两种模式二选一，严禁混用）
 - 情形 (a)(b) 或逐句对照：每句英文的 zh 填该句对应中文，fullZh 填空字符串 ""。
@@ -77,22 +73,13 @@ const PASSAGE_OCR_PROMPT = `你是一个英语短文识别器。输入是 1 到�
 - 中文译文（zh 或 fullZh）中只保留通顺的译文：原图夹在中文词后的（little）（girl）(put on) 等括号逐词注释、音标、栏目名必须全部删除，一个括号都不留（仅纯中文括号可保留）。
 
 输出：只输出合法 JSON（不要 markdown、不要任何解释）：
-{"title":string, "level":"入门"|"初级"|"中级"|"高级"（无法判断可留空字符串 ""）, "fullZh":string, "sentences":[string], "paraFirsts":[string]}
+{"title":string, "level":"入门"|"初级"|"中级"|"高级"（无法判断可留空字符串 ""）, "fullZh":string, "sentences":[string], "lines":[{"t":string,"indent":true|false}]}
 要求：
-- sentences 是英文正文的逐句数组，按阅读顺序排列；paraFirsts 是各段首句的完整英文文本数组（按出现顺序，含 sentences 第一句），后端据此还原段落。
+- sentences 是英文正文的逐句数组，按阅读顺序排列；lines 是英文正文的逐行抄录（每条含 t=该行文字、indent=该行是否有首行缩进）。
 - 情形 (a)(b) 逐句对照时，sentences 元素写成 {"en":string,"zh":string} 且 fullZh 填空字符串 ""；情形 (c)(d) 独立译文框时，sentences 元素用纯英文字符串、fullZh 填整篇中文译文。
 - fullZh 与逐句 zh 只能二选一填写，不能同时有内容；都无译文时两者都留空 ""。
 - 多张图是同一篇短文的不同部分，按顺序拼接，不要重复、不要遗漏。
-- 输出前逐项自检：sentences 是否与原文逐字一致（无漏词/改写）；paraFirsts 是否只含真正段首（无折行误标、无漏标）；fullZh 与逐句 zh 是否二选一、无整框塞入与重复、无括号注释；是否混入了词表或其它板块内容。`;
-
-// 二次专职视觉调用：只判「哪些相邻段被误拆」，只会合并、不会再拆碎
-const PASSAGE_PARA_PROMPT = `你是一个英文排版复核器。输入是 1 到多张图书/课本照片，以及已分好的段落列表（编号 0 开始，每段给出首句和末句）。
-任务：只判断哪些相邻的两段其实属于同一段（被误拆开），输出编号数组 merge（升序、去重）。数字 i 表示「第 i 段与第 i+1 段应合并」。不要重新识别英文，不要翻译，不要解释。
-判据（看原图英文正文）：
-- 应合并：前一段末句所在行没有明显段末留白，或后一段首句没有明显首行缩进，或两段之间没有段间空白/明显更大行距。
-- 不是段边界：行末自动折行、插图旁换行、跨页续行、引号内换行、行首大写开头。
-- 先验：小学/初中英语短文通常只有 2–4 段，宁可合并也不要把段内折行当成新段。
-只输出合法 JSON：{"merge":[int]}`;
+- 输出前逐项自检：sentences 与 lines 是否都与原文逐字一致（无漏词/改写、无多行合并/拆断）；lines 的 indent 是否只标在真正比其余行靠右的行首；fullZh 与逐句 zh 是否二选一、无整框塞入与重复、无括号注释；是否混入了词表或其它板块内容。`;
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
@@ -156,19 +143,8 @@ async function visionPassageOCR(buffers, mimes) {
   let content;
   if (VISION_PROVIDER === 'doubao') content = await callDoubaoVisionMulti(dataUris, PASSAGE_OCR_PROMPT);
   else content = await callQwenVisionMulti(dataUris, PASSAGE_OCR_PROMPT);
-  const parsed = extractPassage(content);
-  const paras = parsed.paragraphs || [];
-  if (paras.length >= 4) {
-    try {
-      const list = paras.map(function (p, i) {
-        return i + '. 首句：' + (p[0] && p[0].en || '') + ' / 末句：' + (p[p.length - 1] && p[p.length - 1].en || '');
-      }).join('\n');
-      const judge = await callQwenVisionMulti(dataUris, PASSAGE_PARA_PROMPT + '\n\n已分段落列表：\n' + list);
-      const merges = extractMergePairs(judge, paras.length);
-      if (merges && merges.length) return applyMergePairs(parsed, merges);
-    } catch (e) { console.error('[passage-para-check] 二次合并复核失败，保留主识别结果：', e.message); }
-  }
-  return parsed;
+  // 段落边界由 extractPassage 按「逐行抄录 + 行首缩进」确定性还原，无需二次视觉调用
+  return extractPassage(content);
 }
 
 // 多图视觉调用：content 数组中按顺序放多张 image_url，再跟文本提示
@@ -292,34 +268,35 @@ function matchSentenceIndex(sents, first) {
   }
   return -1;
 }
-// 解析二次合并复核的 merge（升序、去重；i 表示第 i 段与第 i+1 段合并）
-function extractMergePairs(content, paraCount) {
-  if (!content) return null;
-  let s = String(content).trim().replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/i, '').trim();
-  const a = s.indexOf('{'), b = s.lastIndexOf('}');
-  if (a >= 0 && b > a) s = s.slice(a, b + 1);
-  let obj;
-  try { obj = JSON.parse(s); } catch (_) { return null; }
-  const arr = obj && obj.merge;
-  if (!Array.isArray(arr)) return null;
-  return Array.from(new Set(arr.map(Number).filter(function (n) {
-    return Number.isInteger(n) && n >= 0 && n < paraCount - 1;
-  }))).sort(function (x, y) { return x - y; });
-}
-// 按合并编号重组段落，只减少段数、不改变句子顺序
-function applyMergePairs(parsed, merges) {
-  const paras = parsed.paragraphs || [];
-  if (paras.length < 2 || !merges || !merges.length) return parsed;
-  const parent = paras.map(function (_, i) { return i; });
-  const root = function (i) { while (parent[i] !== i) i = parent[i]; return i; };
-  merges.forEach(function (i) { if (i >= 0 && i < paras.length - 1) parent[root(i + 1)] = root(i); });
-  const out = [];
-  paras.forEach(function (p, i) {
-    const g = root(i);
-    if (!out[g]) out[g] = [];
-    out[g] = out[g].concat(p);
+// 按「逐行抄录 + 行首缩进」确定性还原段落起始句下标：lines=[{t,indent}] → 段首句在 sents 中的下标
+function segmentByLines(sents, lines) {
+  if (!Array.isArray(sents) || !sents.length || !Array.isArray(lines) || !lines.length) return null;
+  const norm = function (s) { return String(s || '').toLowerCase().replace(/[\s"'“”‘’.,!?;:()\-–—]/g, ''); };
+  let full = '';
+  const offs = [];
+  lines.forEach(function (L) {
+    const t = norm(L && L.t);
+    offs.push({ start: full.length, end: full.length + t.length, indent: !!(L && L.indent) });
+    full += t;
   });
-  return Object.assign({}, parsed, { paragraphs: out.filter(Boolean) });
+  if (full.length < 10) return null;
+  const starts = [0];
+  let cursor = 0, matched = 0;
+  sents.forEach(function (s, si) {
+    const key = norm(s && s.en);
+    if (!key) return;
+    const probe = key.slice(0, 24);
+    let pos = full.indexOf(probe, cursor);
+    if (pos < 0) pos = full.indexOf(probe);
+    if (pos < 0) return;
+    matched++;
+    cursor = pos + 1;
+    if (si === 0) return;
+    const hit = offs.some(function (o) { return o.indent && pos >= o.start - 1 && pos <= o.start + 1; });
+    if (hit) starts.push(si);
+  });
+  if (matched < Math.max(1, Math.ceil(sents.length * 0.8))) return null; // 行文本与句子对不上时放弃，回退主识别
+  return Array.from(new Set(starts)).sort(function (a, b) { return a - b; });
 }
 // 解析视觉模型返回的短文 JSON，规范化为 {title, level, fullZh, paragraphs:[[{en,zh}]]}
 function extractPassage(content) {
@@ -349,13 +326,27 @@ function extractPassage(content) {
       });
     });
     let idx = [];
-    if (Array.isArray(obj.paraFirsts) && obj.paraFirsts.length) {
+    let linesNorm = [];
+    let byLines = null;
+    if (Array.isArray(obj.lines) && obj.lines.length) {
+      linesNorm = obj.lines.map(function (L) {
+        return {
+          t: String((L && (L.t || L.text)) || '').trim(),
+          indent: !!(L && (L.indent === true || L.indent === 'true'))
+        };
+      }).filter(function (L) { return L.t; });
+      byLines = segmentByLines(sents, linesNorm);
+    }
+    if (byLines && byLines.length) {
+      idx = byLines;
+    } else if (Array.isArray(obj.paraFirsts) && obj.paraFirsts.length) {
       idx = obj.paraFirsts.map(function (f) { return matchSentenceIndex(sents, f); })
         .filter(function (n) { return n >= 0 && n < sents.length; });
     } else if (Array.isArray(obj.paraStarts)) {
       idx = obj.paraStarts.map(Number)
         .filter(function (n) { return Number.isInteger(n) && n >= 0 && n < sents.length; });
     }
+    if (linesNorm.length) base.lines = linesNorm;
     const starts = Array.from(new Set([0].concat(idx))).sort(function (a, b) { return a - b; });
     starts.forEach(function (st, k) {
       const end = k + 1 < starts.length ? starts[k + 1] : sents.length;
