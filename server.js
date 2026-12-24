@@ -84,6 +84,15 @@ const PASSAGE_OCR_PROMPT = `你是一个英语短文识别器。输入是 1 到�
 - 多张图是同一篇短文的不同部分，按顺序拼接，不要重复、不要遗漏。
 - 输出前逐项自检：sentences 是否与原文逐字一致（无漏词/改写）；paraFirsts 是否只含真正段首（无折行误标、无漏标）；fullZh 与逐句 zh 是否二选一、无整框塞入与重复、无括号注释；是否混入了词表或其它板块内容。`;
 
+// 二次专职视觉调用：只判「段末句」，不重做 OCR。段首 = 段末句 + 1
+const PASSAGE_PARA_PROMPT = `你是一个英文排版分析器。输入是 1 到多张图书/课本照片，以及已识别好的英文逐句列表（编号 0 开始）。
+任务：只找出哪些句子是「段落的最后一句」，输出它们的编号数组 paraEnds（升序，必须包含列表最后一句的编号）。不需要重新识别英文，不需要翻译，不要解释。
+判据（看原图英文正文的每一行）：
+- 段末句：它所在那一行的右侧有明显留白（这一行没有排满到右边距），后面下一句另起一行且有首行缩进。
+- 不是段末句：它所在那一行排满到右边距，下一行只是自动折行；或它与后一句排在同一行；或引号内换行；或拍照分页造成的跨页续行。
+- 一段即使有多行，也只有最后一行右侧留白，所以只有该行结束的那个句子属于 paraEnds。
+只输出合法 JSON：{"paraEnds":[int]}`;
+
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 /* ---------- 解析模型返回的 JSON ---------- */
@@ -146,7 +155,17 @@ async function visionPassageOCR(buffers, mimes) {
   let content;
   if (VISION_PROVIDER === 'doubao') content = await callDoubaoVisionMulti(dataUris, PASSAGE_OCR_PROMPT);
   else content = await callQwenVisionMulti(dataUris, PASSAGE_OCR_PROMPT);
-  return extractPassage(content);
+  const parsed = extractPassage(content);
+  const sents = (parsed.paragraphs || []).flat();
+  if (sents.length >= 2) {
+    try {
+      const list = sents.map(function (s, i) { return i + '. ' + s.en; }).join('\n');
+      const judge = await callQwenVisionMulti(dataUris, PASSAGE_PARA_PROMPT + '\n\n英文逐句列表：\n' + list);
+      const ends = extractParaEnds(judge, sents.length);
+      if (ends && ends.length) return applyParaEnds(parsed, ends);
+    } catch (e) { console.error('[passage-para-check] 二次分段复核失败，保留主识别结果：', e.message); }
+  }
+  return parsed;
 }
 
 // 多图视觉调用：content 数组中按顺序放多张 image_url，再跟文本提示
@@ -269,6 +288,34 @@ function matchSentenceIndex(sents, first) {
     if (n === key || n.indexOf(key) === 0 || key.indexOf(n) === 0) return i;
   }
   return -1;
+}
+// 解析二次分段复核的 paraEnds（升序、去重、末句必含）
+function extractParaEnds(content, total) {
+  if (!content) return null;
+  let s = String(content).trim().replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/i, '').trim();
+  const a = s.indexOf('{'), b = s.lastIndexOf('}');
+  if (a >= 0 && b > a) s = s.slice(a, b + 1);
+  let obj;
+  try { obj = JSON.parse(s); } catch (_) { return null; }
+  const arr = obj && obj.paraEnds;
+  if (!Array.isArray(arr)) return null;
+  const ends = Array.from(new Set(arr.map(Number).filter(function (n) {
+    return Number.isInteger(n) && n >= 0 && n < total;
+  }))).sort(function (x, y) { return x - y; });
+  if (!ends.length || ends[ends.length - 1] !== total - 1) return null;
+  return ends;
+}
+// 按段末句编号重组段落：段首 = 上一段末句 + 1
+function applyParaEnds(parsed, ends) {
+  const sents = (parsed.paragraphs || []).flat();
+  const starts = [0].concat(ends.slice(0, -1).map(function (e) { return e + 1; }));
+  const paragraphs = [];
+  starts.forEach(function (st, k) {
+    const ed = k + 1 < starts.length ? starts[k + 1] : sents.length;
+    const part = sents.slice(st, ed);
+    if (part.length) paragraphs.push(part);
+  });
+  return Object.assign({}, parsed, { paragraphs: paragraphs });
 }
 // 解析视觉模型返回的短文 JSON，规范化为 {title, level, fullZh, paragraphs:[[{en,zh}]]}
 function extractPassage(content) {
