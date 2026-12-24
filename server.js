@@ -64,10 +64,11 @@ const PASSAGE_OCR_PROMPT = `你是一个英语短文识别器。输入是 1 到�
 - 先把英文正文按阅读顺序逐句列进 sentences：一句英文就是一个完整句（以句号、问号、感叹号结束；引号内有多句时，整个引号内容算一个句子，不要拆断引号）。不要把相邻多句合并，也不要把一句拆成两句。
 - 逐字忠实原图，严禁改写、替换或省略任何词：人名、反复出现的专有名词（如 Little Red Riding Hood）、引号内的话、动词时态都必须照抄，不可用 she、he 等代词替代。
 - 再输出 paraFirsts：每个「新段落第一句」的完整英文文本数组（按出现顺序，sentences 的第一句必须包含在内）。后端按句文本定位段落边界，不需要你数下标。
-- 判断段首的实操判据（逐句对照原图）：
-  1. 真段首：该句另起一行、行首有明显首行缩进，且**它的上一行明显没有排满**（右侧留有大段空白）。
-  2. 假段首（一律不列入 paraFirsts）：与前一句排在同一行；或上一行已排满到右边距、本行只是自动折行；或引号内换行；或段末最后一句单独落到下一行；或跨页续行（拍照分页造成的分段）。
-- 输出前逐项核对 paraFirsts：对每个候选段首，回答「它是否和前一句同行或上一行已排满」；只要答案是「是」，就删掉它。
+- 判断段首的实操判据（逐句对照原图，两个条件必须同时成立）：
+  1. 该句另起一行，且行首相对正文常规左边距有**明显首行缩进**（约 1–2 个英文单词宽），不是普通顶格折行；
+  2. 它的上一行是段末：右侧明显留白，且上下两段之间有可见的段间空白或明显更大行距。
+- 排版的先验：小学/初中英语短文一段通常含 3–6 句，整篇通常只有 2–4 段；视觉行首、大写开头、新句子、引号内对话、插图旁换行、跨页续行、行末自动折行**都不等于段首**。宁可少标段首，也不要把段内折行误判成新段。
+- 输出前逐项核对 paraFirsts：对每个候选段首问「它是否有明显首行缩进且前一行是段末留白」；只要有一个条件不确定，就删掉它。
 
 第三步｜中文译文（两种模式二选一，严禁混用）
 - 情形 (a)(b) 或逐句对照：每句英文的 zh 填该句对应中文，fullZh 填空字符串 ""。
@@ -84,14 +85,14 @@ const PASSAGE_OCR_PROMPT = `你是一个英语短文识别器。输入是 1 到�
 - 多张图是同一篇短文的不同部分，按顺序拼接，不要重复、不要遗漏。
 - 输出前逐项自检：sentences 是否与原文逐字一致（无漏词/改写）；paraFirsts 是否只含真正段首（无折行误标、无漏标）；fullZh 与逐句 zh 是否二选一、无整框塞入与重复、无括号注释；是否混入了词表或其它板块内容。`;
 
-// 二次专职视觉调用：只判「段末句」，不重做 OCR。段首 = 段末句 + 1
-const PASSAGE_PARA_PROMPT = `你是一个英文排版分析器。输入是 1 到多张图书/课本照片，以及已识别好的英文逐句列表（编号 0 开始）。
-任务：只找出哪些句子是「段落的最后一句」，输出它们的编号数组 paraEnds（升序，必须包含列表最后一句的编号）。不需要重新识别英文，不需要翻译，不要解释。
-判据（看原图英文正文的每一行）：
-- 段末句：它所在那一行的右侧有明显留白（这一行没有排满到右边距），后面下一句另起一行且有首行缩进。
-- 不是段末句：它所在那一行排满到右边距，下一行只是自动折行；或它与后一句排在同一行；或引号内换行；或拍照分页造成的跨页续行。
-- 一段即使有多行，也只有最后一行右侧留白，所以只有该行结束的那个句子属于 paraEnds。
-只输出合法 JSON：{"paraEnds":[int]}`;
+// 二次专职视觉调用：只判「哪些相邻段被误拆」，只会合并、不会再拆碎
+const PASSAGE_PARA_PROMPT = `你是一个英文排版复核器。输入是 1 到多张图书/课本照片，以及已分好的段落列表（编号 0 开始，每段给出首句和末句）。
+任务：只判断哪些相邻的两段其实属于同一段（被误拆开），输出编号数组 merge（升序、去重）。数字 i 表示「第 i 段与第 i+1 段应合并」。不要重新识别英文，不要翻译，不要解释。
+判据（看原图英文正文）：
+- 应合并：前一段末句所在行没有明显段末留白，或后一段首句没有明显首行缩进，或两段之间没有段间空白/明显更大行距。
+- 不是段边界：行末自动折行、插图旁换行、跨页续行、引号内换行、行首大写开头。
+- 先验：小学/初中英语短文通常只有 2–4 段，宁可合并也不要把段内折行当成新段。
+只输出合法 JSON：{"merge":[int]}`;
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
@@ -156,14 +157,16 @@ async function visionPassageOCR(buffers, mimes) {
   if (VISION_PROVIDER === 'doubao') content = await callDoubaoVisionMulti(dataUris, PASSAGE_OCR_PROMPT);
   else content = await callQwenVisionMulti(dataUris, PASSAGE_OCR_PROMPT);
   const parsed = extractPassage(content);
-  const sents = (parsed.paragraphs || []).flat();
-  if (sents.length >= 2) {
+  const paras = parsed.paragraphs || [];
+  if (paras.length >= 4) {
     try {
-      const list = sents.map(function (s, i) { return i + '. ' + s.en; }).join('\n');
-      const judge = await callQwenVisionMulti(dataUris, PASSAGE_PARA_PROMPT + '\n\n英文逐句列表：\n' + list);
-      const ends = extractParaEnds(judge, sents.length);
-      if (ends && ends.length) return applyParaEnds(parsed, ends);
-    } catch (e) { console.error('[passage-para-check] 二次分段复核失败，保留主识别结果：', e.message); }
+      const list = paras.map(function (p, i) {
+        return i + '. 首句：' + (p[0] && p[0].en || '') + ' / 末句：' + (p[p.length - 1] && p[p.length - 1].en || '');
+      }).join('\n');
+      const judge = await callQwenVisionMulti(dataUris, PASSAGE_PARA_PROMPT + '\n\n已分段落列表：\n' + list);
+      const merges = extractMergePairs(judge, paras.length);
+      if (merges && merges.length) return applyMergePairs(parsed, merges);
+    } catch (e) { console.error('[passage-para-check] 二次合并复核失败，保留主识别结果：', e.message); }
   }
   return parsed;
 }
@@ -289,33 +292,34 @@ function matchSentenceIndex(sents, first) {
   }
   return -1;
 }
-// 解析二次分段复核的 paraEnds（升序、去重、末句必含）
-function extractParaEnds(content, total) {
+// 解析二次合并复核的 merge（升序、去重；i 表示第 i 段与第 i+1 段合并）
+function extractMergePairs(content, paraCount) {
   if (!content) return null;
   let s = String(content).trim().replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/i, '').trim();
   const a = s.indexOf('{'), b = s.lastIndexOf('}');
   if (a >= 0 && b > a) s = s.slice(a, b + 1);
   let obj;
   try { obj = JSON.parse(s); } catch (_) { return null; }
-  const arr = obj && obj.paraEnds;
+  const arr = obj && obj.merge;
   if (!Array.isArray(arr)) return null;
-  const ends = Array.from(new Set(arr.map(Number).filter(function (n) {
-    return Number.isInteger(n) && n >= 0 && n < total;
+  return Array.from(new Set(arr.map(Number).filter(function (n) {
+    return Number.isInteger(n) && n >= 0 && n < paraCount - 1;
   }))).sort(function (x, y) { return x - y; });
-  if (!ends.length || ends[ends.length - 1] !== total - 1) return null;
-  return ends;
 }
-// 按段末句编号重组段落：段首 = 上一段末句 + 1
-function applyParaEnds(parsed, ends) {
-  const sents = (parsed.paragraphs || []).flat();
-  const starts = [0].concat(ends.slice(0, -1).map(function (e) { return e + 1; }));
-  const paragraphs = [];
-  starts.forEach(function (st, k) {
-    const ed = k + 1 < starts.length ? starts[k + 1] : sents.length;
-    const part = sents.slice(st, ed);
-    if (part.length) paragraphs.push(part);
+// 按合并编号重组段落，只减少段数、不改变句子顺序
+function applyMergePairs(parsed, merges) {
+  const paras = parsed.paragraphs || [];
+  if (paras.length < 2 || !merges || !merges.length) return parsed;
+  const parent = paras.map(function (_, i) { return i; });
+  const root = function (i) { while (parent[i] !== i) i = parent[i]; return i; };
+  merges.forEach(function (i) { if (i >= 0 && i < paras.length - 1) parent[root(i + 1)] = root(i); });
+  const out = [];
+  paras.forEach(function (p, i) {
+    const g = root(i);
+    if (!out[g]) out[g] = [];
+    out[g] = out[g].concat(p);
   });
-  return Object.assign({}, parsed, { paragraphs: paragraphs });
+  return Object.assign({}, parsed, { paragraphs: out.filter(Boolean) });
 }
 // 解析视觉模型返回的短文 JSON，规范化为 {title, level, fullZh, paragraphs:[[{en,zh}]]}
 function extractPassage(content) {
