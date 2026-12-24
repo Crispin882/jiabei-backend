@@ -65,18 +65,19 @@ const PASSAGE_OCR_PROMPT = `你是一个英语短文识别器。输入是 1 到�
 - 一句英文就是一个完整句（以句号、问号、感叹号结束）。不要把相邻多句合并进一个 en，也不要把一句拆成两句。
 - 逐字忠实原图，严禁改写、替换或省略任何词：人名、反复出现的专有名词（如 Little Red Riding Hood）、引号内的话、动词时态都必须照抄，不可用 she、he 等代词替代。
 
-第三步｜中文对齐（关键，宁缺勿错）
-- 情形 (a)(b) 或逐句对照：直接取该句对应的中文译文。
-- 情形 (c)(d) 或中文集中在独立译文框：先把整框中文按中文句末标点（。！？）切成单句，去掉括号逐词注释和序号，再按出现顺序与英文句子一一对应。
-- 若译文句数与英文句数不一致，或无法确认某句中文对应哪句英文：对不上的句子 zh 一律填空字符串 ""，严禁把整段/整框中文塞进某一个 zh，严禁把同一段中文重复填给多句，严禁自行翻译补齐。
-- zh 中只保留通顺的中文译文，不保留（little）（girl）等括号注释、音标或栏目名。
+第三步｜中文译文（两种模式二选一，严禁混用）
+- 情形 (a)(b) 或逐句对照：每句英文的 zh 填该句对应中文，fullZh 填空字符串 ""。
+- 情形 (c)(d) 或中文集中在独立译文框：逐句 zh 一律填空字符串 ""；把整框中文按中文句末标点（。！？）切成单句、去掉括号逐词注释和序号，再按原顺序拼接为一个字符串填入 fullZh（整篇中文译文）。
+- 严禁把整框/整段中文塞进某一个 zh，严禁按出现顺序把译文框硬配到英文句子上，严禁把同一段中文重复填给多句，严禁自行翻译补齐。
+- 中文译文（zh 或 fullZh）中只保留通顺的译文，不保留（little）（girl）等括号逐词注释、音标或栏目名。
 
 输出：只输出合法 JSON（不要 markdown、不要任何解释）：
-{"title":string, "level":"入门"|"初级"|"中级"|"高级"（无法判断可留空字符串 ""）, "paragraphs":[[{"en":string,"zh":string}]]}
+{"title":string, "level":"入门"|"初级"|"中级"|"高级"（无法判断可留空字符串 ""）, "fullZh":string, "paragraphs":[[{"en":string,"zh":string}]]}
 要求：
 - paragraphs 是段落数组；每段是句子数组；每句含 en（英文句子）和 zh（对应中文翻译，无对应则 ""）。
+- fullZh 与逐句 zh 只能二选一填写，不能同时有内容；都无译文时两者都留空 ""。
 - 多张图是同一篇短文的不同部分，按顺序拼接，不要重复、不要遗漏。
-- 输出前逐项自检：en 是否与原文逐字一致（无漏词/改写）；段落数是否与英文正文换行一致；每个 zh 是否只含对应的一句中文（无整框塞入、无重复、无括号注释）；是否混入了词表或其它板块内容。`;
+- 输出前逐项自检：en 是否与原文逐字一致（无漏词/改写）；段落数是否与英文正文换行一致；fullZh 与逐句 zh 是否二选一、无整框塞入与重复、无括号注释；是否混入了词表或其它板块内容。`;
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
@@ -226,7 +227,7 @@ async function callDoubaoVision(dataUri, promptText) {
 
 // 解析视觉模型返回的短文 JSON，规范化为 {title, level, paragraphs:[[{en,zh}]]}
 function extractPassage(content) {
-  if (!content) return { title: '', level: '', paragraphs: [] };
+  if (!content) return { title: '', level: '', fullZh: '', paragraphs: [] };
   let s = String(content).trim();
   s = s.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/i, '').trim();
   const a = s.indexOf('{'), b = s.lastIndexOf('}');
@@ -236,16 +237,16 @@ function extractPassage(content) {
   catch (_) {
     // 容错：去尾逗号 + 补对象/数组元素间逗号后重试一次
     try { obj = JSON.parse(s.replace(/,\s*([\]\}])/g, '$1').replace(/\}\s*\{/g, '},{').replace(/\]\s*\[/g, '],[')); }
-    catch (e2) { return { title: '', level: '', paragraphs: [] }; }
+    catch (e2) { return { title: '', level: '', fullZh: '', paragraphs: [] }; }
   }
-  if (!obj || !Array.isArray(obj.paragraphs)) return { title: '', level: '', paragraphs: [] };
+  if (!obj || !Array.isArray(obj.paragraphs)) return { title: '', level: '', fullZh: '', paragraphs: [] };
   const paragraphs = obj.paragraphs.map(function (para) {
     return (para || []).map(function (s2) {
       if (typeof s2 === 'string') return { en: s2.trim(), zh: '' };
       return { en: (s2.en || '').trim(), zh: (s2.zh || '').trim() };
     }).filter(function (x) { return x.en; });
   }).filter(function (p) { return p.length; });
-  return { title: (obj.title || '').trim(), level: (obj.level || '').trim(), paragraphs: paragraphs };
+  return { title: (obj.title || '').trim(), level: (obj.level || '').trim(), fullZh: (obj.fullZh || '').trim(), paragraphs: paragraphs };
 }
 
 /* ---------- 无 key 本地 Tesseract 兜底 ---------- */
@@ -617,7 +618,7 @@ app.post('/ocr-passage', upload.array('images', 6), (req, res) => {
         finishTask(id, { status: 'error', error: '云端视觉识别失败：' + (e && e.message || e) + '（可能是免费额度用尽，请稍后重试或改用「我自己写」）' });
         return;
       }
-      finishTask(id, { status: 'done', passage: passage || { title: '', level: '', paragraphs: [] }, source: source });
+      finishTask(id, { status: 'done', passage: passage || { title: '', level: '', fullZh: '', paragraphs: [] }, source: source });
     } catch (e) { finishTask(id, { status: 'error', error: e.message || String(e) }); }
   })();
   res.status(202).json({ taskId: id, status: 'processing' });
