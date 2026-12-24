@@ -63,7 +63,7 @@ const PASSAGE_OCR_PROMPT = `你是一个英语短文识别器。输入是 1 到�
 第二步｜先逐句列出英文，再逐行抄录英文正文并标出「首行缩进」
 - sentences：把英文正文按阅读顺序逐句列进 sentences：一句英文就是一个完整句（以句号、问号、感叹号结束；引号内有多句时，整个引号内容算一个句子，不要拆断引号）。不要把相邻多句合并，也不要把一句拆成两句。逐字忠实原图，严禁改写、替换或省略任何词：人名、反复出现的专有名词（如 Little Red Riding Hood）、引号内的话、动词时态都必须照抄，不可用 she、he 等代词替代。
 - lines：把英文正文按图片上的**印刷行**逐行抄录，一行一条，按阅读顺序（先左页再右页，从上到下）。保留原图真实换行位置：不要把相邻两行合并成一条，也不要按句子重新断行；每行文字逐字照抄（行首行尾的标点、引号照原样）。
-- indent：每条 line 标注该行行首是否有「首行缩进」——即该行第一个字母比同一栏的其余正文行**明显靠右**（约 1–2 个英文单词宽，肉眼可见整行右移）。每段的第一行、以及整篇第一行为 true；正文中间的自动折行、引号内换行、插图旁换行、跨页续行一律为 false。判断只看行首左边界，与句子长短、语义、行末留白无关。
+- indent：每条 line 标注该行行首是否有「首行缩进」——即该行第一个字母比同一栏的其余正文行**明显靠右**（约 1–2 个英文单词宽，肉眼可见整行右移）。每段的第一行、以及整篇第一行为 true；正文中间的自动折行、引号内换行、插图旁换行、跨页续行一律为 false。判断只看行首左边界，与句子长短、语义、行末留白无关；**行首是句子开头或首字母大写（如 When、Little、The）并不等于缩进，只要该行首字母与上下行左对齐就必须标 false**。
 - 段落边界由后端按「indent 为 true 的行开头的句子」还原，你不需要输出段落数组。
 
 第三步｜中文译文（两种模式二选一，严禁混用）
@@ -268,7 +268,20 @@ function matchSentenceIndex(sents, first) {
   }
   return -1;
 }
-// 按「逐行抄录 + 行首缩进」确定性还原段落起始句下标：lines=[{t,indent}] → 段首句在 sents 中的下标
+// 估算一行英文的排版宽度（em 近似）：用于判断「上一行是否排满」。段落末行通常明显短于整栏宽度，自动折行的行接近排满
+function lineWidthEm(s) {
+  let t = 0;
+  for (const ch of String(s || '')) {
+    if (ch === ' ') t += 0.30;
+    else if ('iljtfIr.,\'’`!:;|()[]"“”'.indexOf(ch) >= 0) t += (ch === 'r' ? 0.36 : 0.32);
+    else if ('mwMW'.indexOf(ch) >= 0) t += 0.90;
+    else if (ch >= 'A' && ch <= 'Z') t += 0.72;
+    else if (ch >= '0' && ch <= '9') t += 0.58;
+    else t += 0.55;
+  }
+  return t;
+}
+// 按「逐行抄录 + 行首缩进 + 上一行是否排满」确定性还原段落起始句下标：lines=[{t,indent}] → 段首句在 sents 中的下标
 function segmentByLines(sents, lines) {
   if (!Array.isArray(sents) || !sents.length || !Array.isArray(lines) || !lines.length) return null;
   const norm = function (s) { return String(s || '').toLowerCase().replace(/[\s"'“”‘’.,!?;:()\-–—]/g, ''); };
@@ -276,10 +289,17 @@ function segmentByLines(sents, lines) {
   const offs = [];
   lines.forEach(function (L) {
     const t = norm(L && L.t);
-    offs.push({ start: full.length, end: full.length + t.length, indent: !!(L && L.indent) });
+    offs.push({ start: full.length, end: full.length + t.length, indent: !!(L && L.indent), w: lineWidthEm(L && L.t) });
     full += t;
   });
   if (full.length < 10) return null;
+  // 邻域最大行宽（±6 行），用于判断某一行是否排满
+  const localMax = function (i) {
+    const a = Math.max(0, i - 6), b = Math.min(offs.length - 1, i + 5);
+    let mx = 0;
+    for (let k = a; k <= b; k++) if (offs[k].w > mx) mx = offs[k].w;
+    return mx || 1;
+  };
   const starts = [0];
   let cursor = 0, matched = 0;
   sents.forEach(function (s, si) {
@@ -292,8 +312,15 @@ function segmentByLines(sents, lines) {
     matched++;
     cursor = pos + 1;
     if (si === 0) return;
-    const hit = offs.some(function (o) { return o.indent && pos >= o.start - 1 && pos <= o.start + 1; });
-    if (hit) starts.push(si);
+    let li = -1;
+    for (let k = 0; k < offs.length; k++) {
+      if (pos >= offs[k].start - 1 && pos <= offs[k].start + 1) { li = k; break; }
+    }
+    if (li <= 0) return;
+    const ratio = offs[li - 1].w / localMax(li - 1);
+    const veryShort = ratio < 0.55;          // 上一行明显没排满 → 必为段末
+    const shortPrev = ratio < 0.88;          // 上一行未排满（需模型缩进标记确认，防大写行首误判）
+    if (veryShort || (shortPrev && offs[li].indent)) starts.push(si);
   });
   if (matched < Math.max(1, Math.ceil(sents.length * 0.8))) return null; // 行文本与句子对不上时放弃，回退主识别
   return Array.from(new Set(starts)).sort(function (a, b) { return a - b; });
