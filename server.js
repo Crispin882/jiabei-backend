@@ -61,15 +61,17 @@ const PASSAGE_OCR_PROMPT = `你是一个英语短文识别器。输入是 1 到�
 必须忽略：书名/栏目名、章节标题、页码、单词表、音标、括号里的逐词释义（如 little、girl、wear 这类夹在中文里的括注）、插图文字、以及不属于本篇短文的其它板块（如相邻的另一篇故事）。title 只取本篇短文的标题，没有就留空。
 
 第二步｜按原文还原段落与逐句边界
-- 段落划分严格遵循英文正文的换行/分段；跨页处如果是同一段的续文，就顺接为上一段，不要因为拍照分页而硬分段，也不要把段末句子另起一段。
-- 一句英文就是一个完整句（以句号、问号、感叹号结束）。不要把相邻多句合并进一个 en，也不要把一句拆成两句。
+- 段落边界只看**段首缩进或段间明显空白行**，**不看行末自动折行**：一行排到行尾换到下一行继续、且下一行没有缩进时，仍属同一段；绝不能把折行、引号内说的话、或某一行单独另起一段。
+- 跨页处如果是同一段的续文，就顺接为上一段，不要因为拍照分页而硬分段，也不要把段末句子另起一段。
+- 一句英文就是一个完整句（以句号、问号、感叹号结束，含引号内结束的句子）。不要把相邻多句合并进一个 en，也不要把一句拆成两句。
 - 逐字忠实原图，严禁改写、替换或省略任何词：人名、反复出现的专有名词（如 Little Red Riding Hood）、引号内的话、动词时态都必须照抄，不可用 she、he 等代词替代。
+- 输出前逐段核对段首第一句：相邻两段的段首句在原图上必须确有缩进或空行分隔；否则把这两段合并为同一段。
 
 第三步｜中文译文（两种模式二选一，严禁混用）
 - 情形 (a)(b) 或逐句对照：每句英文的 zh 填该句对应中文，fullZh 填空字符串 ""。
 - 情形 (c)(d) 或中文集中在独立译文框：逐句 zh 一律填空字符串 ""；把整框中文按中文句末标点（。！？）切成单句、去掉括号逐词注释和序号，再按原顺序拼接为一个字符串填入 fullZh（整篇中文译文）。
 - 严禁把整框/整段中文塞进某一个 zh，严禁按出现顺序把译文框硬配到英文句子上，严禁把同一段中文重复填给多句，严禁自行翻译补齐。
-- 中文译文（zh 或 fullZh）中只保留通顺的译文，不保留（little）（girl）等括号逐词注释、音标或栏目名。
+- 中文译文（zh 或 fullZh）中只保留通顺的译文：原图夹在中文词后的（little）（girl）(put on) 等括号逐词注释、音标、栏目名必须全部删除，一个括号都不留（仅纯中文括号可保留）。
 
 输出：只输出合法 JSON（不要 markdown、不要任何解释）：
 {"title":string, "level":"入门"|"初级"|"中级"|"高级"（无法判断可留空字符串 ""）, "fullZh":string, "paragraphs":[[{"en":string,"zh":string}]]}
@@ -225,7 +227,36 @@ async function callDoubaoVision(dataUri, promptText) {
   return content;
 }
 
-// 解析视觉模型返回的短文 JSON，规范化为 {title, level, paragraphs:[[{en,zh}]]}
+// 剥离中文译文中的括号逐词注释/音标（如（little）(put on)（/lɪtl/））；纯中文括号内容保留
+function stripGlosses(s) {
+  return String(s || '')
+    .replace(/[（(]\s*[^）)]*[A-Za-z\u0250-\u02AFˈˌ:][^）)]*\s*[）)]/g, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+// 把模型误合并的多句英文拆成逐句（句末标点 + 空白 + 大写/开引号）；引号未闭合处不拆，避免拆断引语
+function splitEnglishSentences(en) {
+  const s = String(en || '').trim();
+  if (!s) return [];
+  const out = [];
+  let last = 0;
+  const re = /([.!?]["'”’]?)\s+(?=[A-Z“"‘'])/g;
+  let m;
+  while ((m = re.exec(s)) !== null) {
+    const end = m.index + m[1].length;
+    const seg = s.slice(last, end);
+    const dq = (seg.match(/"/g) || []).length;
+    const open = (seg.match(/“/g) || []).length + Math.ceil(dq / 2);
+    const close = (seg.match(/”/g) || []).length + Math.floor(dq / 2);
+    if (open > close) continue; // 仍在引号内，不拆
+    if (seg.trim()) out.push(seg.trim());
+    last = m.index + m[0].length;
+  }
+  const tail = s.slice(last).trim();
+  if (tail) out.push(tail);
+  return out;
+}
+// 解析视觉模型返回的短文 JSON，规范化为 {title, level, fullZh, paragraphs:[[{en,zh}]]}
 function extractPassage(content) {
   if (!content) return { title: '', level: '', fullZh: '', paragraphs: [] };
   let s = String(content).trim();
@@ -240,13 +271,19 @@ function extractPassage(content) {
     catch (e2) { return { title: '', level: '', fullZh: '', paragraphs: [] }; }
   }
   if (!obj || !Array.isArray(obj.paragraphs)) return { title: '', level: '', fullZh: '', paragraphs: [] };
-  const paragraphs = obj.paragraphs.map(function (para) {
-    return (para || []).map(function (s2) {
-      if (typeof s2 === 'string') return { en: s2.trim(), zh: '' };
-      return { en: (s2.en || '').trim(), zh: (s2.zh || '').trim() };
-    }).filter(function (x) { return x.en; });
-  }).filter(function (p) { return p.length; });
-  return { title: (obj.title || '').trim(), level: (obj.level || '').trim(), fullZh: (obj.fullZh || '').trim(), paragraphs: paragraphs };
+  const paragraphs = [];
+  (obj.paragraphs || []).forEach(function (para) {
+    const sents = [];
+    (para || []).forEach(function (s2) {
+      const en = typeof s2 === 'string' ? s2.trim() : String(s2.en || '').trim();
+      const zh = stripGlosses(typeof s2 === 'string' ? '' : s2.zh);
+      splitEnglishSentences(en).forEach(function (part, i) {
+        sents.push({ en: part, zh: i === 0 ? zh : '' });
+      });
+    });
+    if (sents.length) paragraphs.push(sents);
+  });
+  return { title: (obj.title || '').trim(), level: (obj.level || '').trim(), fullZh: stripGlosses(obj.fullZh), paragraphs: paragraphs };
 }
 
 /* ---------- 无 key 本地 Tesseract 兜底 ---------- */
