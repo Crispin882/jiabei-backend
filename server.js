@@ -63,9 +63,11 @@ const PASSAGE_OCR_PROMPT = `你是一个英语短文识别器。输入是 1 到�
 第二步｜先逐句列出英文，再单独标出「段首句」
 - 先把英文正文按阅读顺序逐句列进 sentences：一句英文就是一个完整句（以句号、问号、感叹号结束；引号内有多句时，整个引号内容算一个句子，不要拆断引号）。不要把相邻多句合并，也不要把一句拆成两句。
 - 逐字忠实原图，严禁改写、替换或省略任何词：人名、反复出现的专有名词（如 Little Red Riding Hood）、引号内的话、动词时态都必须照抄，不可用 she、he 等代词替代。
-- 再输出 paraStarts：每个「新段落第一句」在 sentences 中的下标（从 0 开始，升序排列，必须包含 0）。后端按这些下标还原段落。
-- 判断段首的唯一依据：该句在原图上是**新段落的首行**，行首有明显首行缩进（约 1–2 个汉字宽）或段前有空白行。以下情况都不算段首，绝不给下标：行末排满后的自动折行；引号内另起一行；跨页续行；插图旁换行；段末最后一句单独落到下一行。
-- 输出前逐项核对 paraStarts：对照原图确认每个下标对应的句子确有首行缩进或空行；只是折行的下标一律删掉，漏标的真段首一律补上。
+- 再输出 paraFirsts：每个「新段落第一句」的完整英文文本数组（按出现顺序，sentences 的第一句必须包含在内）。后端按句文本定位段落边界，不需要你数下标。
+- 判断段首的实操判据（逐句对照原图）：
+  1. 真段首：该句另起一行、行首有明显首行缩进，且**它的上一行明显没有排满**（右侧留有大段空白）。
+  2. 假段首（一律不列入 paraFirsts）：与前一句排在同一行；或上一行已排满到右边距、本行只是自动折行；或引号内换行；或段末最后一句单独落到下一行；或跨页续行（拍照分页造成的分段）。
+- 输出前逐项核对 paraFirsts：对每个候选段首，回答「它是否和前一句同行或上一行已排满」；只要答案是「是」，就删掉它。
 
 第三步｜中文译文（两种模式二选一，严禁混用）
 - 情形 (a)(b) 或逐句对照：每句英文的 zh 填该句对应中文，fullZh 填空字符串 ""。
@@ -74,13 +76,13 @@ const PASSAGE_OCR_PROMPT = `你是一个英语短文识别器。输入是 1 到�
 - 中文译文（zh 或 fullZh）中只保留通顺的译文：原图夹在中文词后的（little）（girl）(put on) 等括号逐词注释、音标、栏目名必须全部删除，一个括号都不留（仅纯中文括号可保留）。
 
 输出：只输出合法 JSON（不要 markdown、不要任何解释）：
-{"title":string, "level":"入门"|"初级"|"中级"|"高级"（无法判断可留空字符串 ""）, "fullZh":string, "sentences":[string], "paraStarts":[int]}
+{"title":string, "level":"入门"|"初级"|"中级"|"高级"（无法判断可留空字符串 ""）, "fullZh":string, "sentences":[string], "paraFirsts":[string]}
 要求：
-- sentences 是英文正文的逐句数组，按阅读顺序排列；paraStarts 是各段首句在 sentences 中的下标数组（升序、含 0），后端据此还原段落。
+- sentences 是英文正文的逐句数组，按阅读顺序排列；paraFirsts 是各段首句的完整英文文本数组（按出现顺序，含 sentences 第一句），后端据此还原段落。
 - 情形 (a)(b) 逐句对照时，sentences 元素写成 {"en":string,"zh":string} 且 fullZh 填空字符串 ""；情形 (c)(d) 独立译文框时，sentences 元素用纯英文字符串、fullZh 填整篇中文译文。
 - fullZh 与逐句 zh 只能二选一填写，不能同时有内容；都无译文时两者都留空 ""。
 - 多张图是同一篇短文的不同部分，按顺序拼接，不要重复、不要遗漏。
-- 输出前逐项自检：sentences 是否与原文逐字一致（无漏词/改写）；paraStarts 是否只含真正段首（无折行误标、无漏标）；fullZh 与逐句 zh 是否二选一、无整框塞入与重复、无括号注释；是否混入了词表或其它板块内容。`;
+- 输出前逐项自检：sentences 是否与原文逐字一致（无漏词/改写）；paraFirsts 是否只含真正段首（无折行误标、无漏标）；fullZh 与逐句 zh 是否二选一、无整框塞入与重复、无括号注释；是否混入了词表或其它板块内容。`;
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
@@ -257,6 +259,17 @@ function splitEnglishSentences(en) {
   if (tail) out.push(tail);
   return out;
 }
+// 按段首句文本在逐句数组中定位下标（忽略标点/引号/大小写差异）
+function matchSentenceIndex(sents, first) {
+  const norm = s => String(s || '').replace(/[\s“”"'‘’.,!?;:]/g, '').toLowerCase();
+  const key = norm(first).slice(0, 28);
+  if (!key) return -1;
+  for (let i = 0; i < sents.length; i++) {
+    const n = norm(sents[i].en);
+    if (n === key || n.indexOf(key) === 0 || key.indexOf(n) === 0) return i;
+  }
+  return -1;
+}
 // 解析视觉模型返回的短文 JSON，规范化为 {title, level, fullZh, paragraphs:[[{en,zh}]]}
 function extractPassage(content) {
   if (!content) return { title: '', level: '', fullZh: '', paragraphs: [] };
@@ -284,8 +297,14 @@ function extractPassage(content) {
         sents.push({ en: part, zh: i === 0 ? zh : '' });
       });
     });
-    const idx = (Array.isArray(obj.paraStarts) ? obj.paraStarts : [])
-      .map(Number).filter(function (n) { return Number.isInteger(n) && n >= 0 && n < sents.length; });
+    let idx = [];
+    if (Array.isArray(obj.paraFirsts) && obj.paraFirsts.length) {
+      idx = obj.paraFirsts.map(function (f) { return matchSentenceIndex(sents, f); })
+        .filter(function (n) { return n >= 0 && n < sents.length; });
+    } else if (Array.isArray(obj.paraStarts)) {
+      idx = obj.paraStarts.map(Number)
+        .filter(function (n) { return Number.isInteger(n) && n >= 0 && n < sents.length; });
+    }
     const starts = Array.from(new Set([0].concat(idx))).sort(function (a, b) { return a - b; });
     starts.forEach(function (st, k) {
       const end = k + 1 < starts.length ? starts[k + 1] : sents.length;
